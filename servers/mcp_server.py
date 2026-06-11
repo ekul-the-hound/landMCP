@@ -1,13 +1,22 @@
-"""FastMCP server exposing Land.com land-finding tools.
+"""FastMCP server exposing real-estate data tools across multiple sources.
 
 Run with::
 
     python -m servers.mcp_server
 
-The server wires together the database, fetcher, analyzer, and location
-service, and exposes ten MCP tools. Every tool is wrapped so that failures
-are logged with context and re-raised as ToolError, which MCP clients render
-as a clean error rather than a stack trace.
+The server ("real-estate-mcp") wires together the database, the Land.com
+fetcher, the Crexi / LoopNet / CoStar scrapers, the analyzer, and the location
+service. It exposes land tools (Land.com) alongside commercial tools (Crexi,
+LoopNet) and market-statistics tools (CoStar). Every tool is wrapped so that
+failures are logged with context and re-raised as ToolError, which MCP clients
+render as a clean error rather than a stack trace.
+
+Supported sources:
+
+* Land.com — residential / recreational land listings
+* Crexi.com — commercial: industrial, office
+* LoopNet.com — commercial: industrial, office, retail, land
+* CoStar.com — market statistics (vacancy, absorption, rent growth, comps)
 """
 
 from __future__ import annotations
@@ -49,15 +58,30 @@ from models.schemas import (
     SavePropertyOutput,
     SearchAreaOutput,
     FilterOutskirtsOutput,
+    SearchCREOutput,
+    GetMarketDataOutput,
+    GetCREPropertyDetailsOutput,
+    SearchAllRealEstateOutput,
 )
 from services.landcom_fetcher import FetcherError, LandcomFetcher
+from services.crexi_scraper import CrexiScraper, CrexiError
+from services.loopnet_scraper import LoopNetScraper, LoopNetError
+from services.costar_scraper import CostarScraper, CostarError
 from services.location_service import LocationService
 from services.property_analyzer import PropertyAnalyzer
 from utils.logging import setup_logging
 
 logger = structlog.get_logger(__name__)
 
-mcp = FastMCP(name="landcom-land-finder", version="1.0.0")
+SERVER_DESCRIPTION = (
+    "Real estate data MCP for Land.com, Crexi, LoopNet, and Costar"
+)
+
+mcp = FastMCP(
+    name="real-estate-mcp",
+    version="1.0.0",
+    instructions=SERVER_DESCRIPTION,
+)
 
 
 # --------------------------------------------------------------------------
@@ -71,6 +95,9 @@ class _Services:
         self.fetcher: Optional[LandcomFetcher] = None
         self.analyzer: Optional[PropertyAnalyzer] = None
         self.location: Optional[LocationService] = None
+        self.crexi: Optional[CrexiScraper] = None
+        self.loopnet: Optional[LoopNetScraper] = None
+        self.costar: Optional[CostarScraper] = None
         self._ready = False
 
     async def init(self) -> None:
@@ -80,11 +107,16 @@ class _Services:
         self.db = await create_database()
         self.location = LocationService()
         self.fetcher = LandcomFetcher()
+        self.crexi = CrexiScraper()
+        self.loopnet = LoopNetScraper()
+        self.costar = CostarScraper()
         self.analyzer = PropertyAnalyzer(db=self.db, location_service=self.location)
         self._ready = True
         logger.info("services_initialized")
 
     async def shutdown(self) -> None:
+        if self.costar is not None:
+            await self.costar.close()
         if self.db is not None:
             await self.db.close()
         logger.info("services_shutdown")
@@ -335,6 +367,9 @@ def tool_handler(func):
         except FetcherError as exc:
             logger.exception("tool_fetch_error", tool=name)
             raise ToolError(f"{name}: data source error: {exc}") from exc
+        except (CrexiError, LoopNetError, CostarError) as exc:
+            logger.exception("tool_scraper_error", tool=name)
+            raise ToolError(f"{name}: CRE data source error: {exc}") from exc
         except Exception as exc:
             logger.exception("tool_error", tool=name)
             raise ToolError(f"{name}: {exc}") from exc
@@ -348,7 +383,7 @@ def tool_handler(func):
 @mcp.tool()
 @tool_handler
 async def search_area(query: SearchQuery) -> SearchAreaOutput:
-    """Search Land.com for listings matching a structured query.
+    """Searches Land.com for residential land properties.
 
     Fetches listings via the configured data source (Apify or scraping),
     stores them in the local database, and returns the normalized results.
@@ -369,7 +404,7 @@ async def search_area(query: SearchQuery) -> SearchAreaOutput:
 async def get_area_stats(
     area: str, property_type: str = "residential_land"
 ) -> GetAreaStatsOutput:
-    """Compute price-per-acre statistics for an area.
+    """Computes stats for Land.com land properties.
 
     Returns mean, median, min, max, standard deviation, and sample size for
     the given property type. Results are cached for one hour.
@@ -662,6 +697,268 @@ async def get_map_markers(property_ids: List[str]) -> GetMapMarkersOutput:
                 )
             )
     return GetMapMarkersOutput(markers=markers)
+
+
+# --------------------------------------------------------------------------
+# Commercial real-estate (CRE) tools
+# --------------------------------------------------------------------------
+# Valid CRE property types accepted by the search tools.
+_CRE_PROPERTY_TYPES = {"industrial", "office", "retail", "land"}
+
+
+async def _search_crexi(
+    svc: "_Services",
+    area: str,
+    property_type: str,
+    min_sf: float,
+    max_sf: float,
+    max_price: float,
+) -> List:
+    """Run the appropriate Crexi search for a property type.
+
+    Crexi exposes dedicated industrial / office / land methods. Each supported
+    type maps to a concrete call; "retail" (which Crexi has no dedicated method
+    for here) falls back to the office search as the closest generic commercial
+    path. For land, the sf bounds are reused as acreage bounds.
+    """
+    if property_type == "industrial":
+        return await svc.crexi.search_industrial(area, min_sf, max_sf, max_price)
+    if property_type == "office":
+        return await svc.crexi.search_office(area, min_sf, max_sf, max_price)
+    if property_type == "land":
+        # Crexi land search is acreage-based; reuse min_sf/max_sf as acre bounds.
+        return await svc.crexi.search_land(area, min_sf, max_sf, max_price)
+    # retail (or anything else Crexi lacks a dedicated method for): use office
+    # search as the closest generic commercial path.
+    return await svc.crexi.search_office(area, min_sf, max_sf, max_price)
+
+
+@mcp.tool()
+@tool_handler
+async def search_cre(
+    area: str,
+    property_type: str,
+    min_sf: float,
+    max_sf: float,
+    max_price: float,
+) -> SearchCREOutput:
+    """Searches Crexi + LoopNet for commercial properties (industrial, office, retail).
+
+    Queries both sources concurrently and combines their listings. If one source
+    fails, the other's results are still returned (with that source omitted from
+    ``sources``); if both fail, the underlying error propagates as a ToolError.
+
+    Args:
+        area: Location string (city, "City, ST", county, or ZIP).
+        property_type: One of "industrial", "office", "retail", "land".
+        min_sf: Minimum building square footage (acreage bound for land).
+        max_sf: Maximum building square footage.
+        max_price: Maximum asking price in USD.
+    Returns:
+        SearchCREOutput with the merged commercial properties, total count, and
+        the list of sources that returned successfully.
+    """
+    if property_type not in _CRE_PROPERTY_TYPES:
+        raise ToolError(
+            f"search_cre: property_type must be one of "
+            f"{sorted(_CRE_PROPERTY_TYPES)}, got {property_type!r}"
+        )
+    svc = await _svc()
+
+    crexi_task = asyncio.create_task(
+        _search_crexi(svc, area, property_type, min_sf, max_sf, max_price)
+    )
+    loopnet_task = asyncio.create_task(
+        svc.loopnet.search_commercial(
+            area, property_type, min_sf, max_sf, max_price
+        )
+    )
+    results = await asyncio.gather(
+        crexi_task, loopnet_task, return_exceptions=True
+    )
+
+    merged: List = []
+    sources: List[str] = []
+    for source_name, result in zip(("crexi", "loopnet"), results):
+        if isinstance(result, Exception):
+            logger.warning(
+                "cre_source_failed", source=source_name, error=str(result)
+            )
+            continue
+        merged.extend(result)
+        sources.append(source_name)
+
+    if not sources:
+        # Both sources failed: surface the first error.
+        first_err = next(r for r in results if isinstance(r, Exception))
+        raise ToolError(f"search_cre: all sources failed: {first_err}")
+
+    return SearchCREOutput(
+        properties=merged, total_count=len(merged), sources=sources
+    )
+
+
+@mcp.tool()
+@tool_handler
+async def get_market_data(area: str, property_type: str) -> GetMarketDataOutput:
+    """Fetches market data from Costar for commercial properties.
+
+    Returns the full MarketStats model plus the headline metrics promoted to
+    top-level fields for convenience.
+
+    Args:
+        area: Metro / submarket name (e.g. "Dallas-Fort Worth").
+        property_type: "industrial", "office", "retail", "land", ...
+    Returns:
+        GetMarketDataOutput with the MarketStats and promoted headline metrics.
+    """
+    svc = await _svc()
+    stats = await svc.costar.get_market_stats(area, property_type)
+    return GetMarketDataOutput(
+        market_stats=stats,
+        vacancy_rate=stats.vacancy_rate,
+        absorption_rate=stats.absorption_rate,
+        rent_growth_1yr=stats.rent_growth_1yr,
+        rent_growth_3yr=stats.rent_growth_3yr,
+        rent_growth_5yr=stats.rent_growth_5yr,
+        asking_rent_avg=stats.asking_rent_avg,
+        available_space_sf=stats.available_space,
+    )
+
+
+@mcp.tool()
+@tool_handler
+async def get_cre_property_details(
+    property_id: str, source: str
+) -> GetCREPropertyDetailsOutput:
+    """Fetch full details for a commercial property from Crexi or LoopNet.
+
+    The scrapers fetch detail pages by URL; ``property_id`` may be either a full
+    listing URL or a bare id, in which case the canonical source URL is built
+    from it.
+
+    Args:
+        property_id: A listing URL or bare listing id for the chosen source.
+        source: "crexi" or "loopnet".
+    Returns:
+        GetCREPropertyDetailsOutput with the CommercialPropertyDetail.
+    """
+    svc = await _svc()
+    src = source.strip().lower()
+    if src == "crexi":
+        url = (
+            property_id
+            if property_id.startswith("http")
+            else f"https://www.crexi.com/properties/{property_id}"
+        )
+        detail = await svc.crexi.get_property_details(url)
+    elif src == "loopnet":
+        url = (
+            property_id
+            if property_id.startswith("http")
+            else f"https://www.loopnet.com/Listing/{property_id}"
+        )
+        detail = await svc.loopnet.get_property_details(url)
+    else:
+        raise ToolError(
+            f"get_cre_property_details: source must be 'crexi' or 'loopnet', "
+            f"got {source!r}"
+        )
+    return GetCREPropertyDetailsOutput(property=detail)
+
+
+@mcp.tool()
+@tool_handler
+async def search_all_real_estate(
+    area: str,
+    min_sf: float,
+    max_sf: float,
+    max_price: float,
+) -> SearchAllRealEstateOutput:
+    """Searches Land.com + Crexi + LoopNet for all property types.
+
+    Runs the Land.com land search and the commercial searches (industrial +
+    office across Crexi and LoopNet) concurrently, returning land and commercial
+    listings separately. Sources that fail are omitted from ``sources`` rather
+    than failing the whole call, unless every source fails.
+
+    Args:
+        area: Location string to search across all sources.
+        min_sf: Minimum building square footage for the commercial search.
+        max_sf: Maximum building square footage for the commercial search.
+        max_price: Maximum asking price in USD.
+    Returns:
+        SearchAllRealEstateOutput with land_properties, commercial_properties,
+        a combined total_count, and the list of successful sources.
+    """
+    svc = await _svc()
+
+    # Land.com search uses acreage bounds; sf bounds don't map to acres, so the
+    # land query is left acreage-unbounded and constrained by price only.
+    land_query = SearchQuery(area=area, max_price=max_price, area_type="city")
+
+    async def _land() -> List[Property]:
+        props = await svc.fetcher.search_landcom(land_query)
+        await _store_properties(props)
+        return props
+
+    async def _commercial_crexi() -> List:
+        out: List = []
+        for ptype in ("industrial", "office"):
+            out.extend(
+                await svc.crexi.search_industrial(area, min_sf, max_sf, max_price)
+                if ptype == "industrial"
+                else await svc.crexi.search_office(area, min_sf, max_sf, max_price)
+            )
+        return out
+
+    async def _commercial_loopnet() -> List:
+        out: List = []
+        for ptype in ("industrial", "office"):
+            out.extend(
+                await svc.loopnet.search_commercial(
+                    area, ptype, min_sf, max_sf, max_price
+                )
+            )
+        return out
+
+    land_res, crexi_res, loopnet_res = await asyncio.gather(
+        _land(), _commercial_crexi(), _commercial_loopnet(), return_exceptions=True
+    )
+
+    sources: List[str] = []
+    land_props: List[Property] = []
+    commercial: List = []
+
+    if isinstance(land_res, Exception):
+        logger.warning("all_re_landcom_failed", error=str(land_res))
+    else:
+        land_props = land_res
+        sources.append("landcom")
+
+    for source_name, result in (("crexi", crexi_res), ("loopnet", loopnet_res)):
+        if isinstance(result, Exception):
+            logger.warning(
+                "all_re_source_failed", source=source_name, error=str(result)
+            )
+            continue
+        commercial.extend(result)
+        sources.append(source_name)
+
+    if not sources:
+        first_err = next(
+            r
+            for r in (land_res, crexi_res, loopnet_res)
+            if isinstance(r, Exception)
+        )
+        raise ToolError(f"search_all_real_estate: all sources failed: {first_err}")
+
+    return SearchAllRealEstateOutput(
+        land_properties=land_props,
+        commercial_properties=commercial,
+        total_count=len(land_props) + len(commercial),
+        sources=sources,
+    )
 
 
 # --------------------------------------------------------------------------
