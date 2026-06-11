@@ -104,6 +104,28 @@ async def _svc() -> _Services:
 # Persistence helpers
 # --------------------------------------------------------------------------
 def _property_to_row(p: Property) -> PropertyModel:
+    # Helper: serialize a list of pydantic sub-models (or dicts) to JSON, or None.
+    def _dump_list(value):
+        if not value:
+            return None
+        out = []
+        for item in value:
+            if hasattr(item, "model_dump"):
+                out.append(item.model_dump())
+            else:
+                out.append(item)
+        return json.dumps(out)
+
+    def _dump_obj(value):
+        if value is None:
+            return None
+        if hasattr(value, "model_dump"):
+            return json.dumps(value.model_dump())
+        return json.dumps(value)
+
+    # getattr with default: lite Property lacks the PropertyFull-only fields.
+    g = lambda name: getattr(p, name, None)  # noqa: E731
+
     return PropertyModel(
         property_id=p.property_id,
         price=p.price,
@@ -130,6 +152,87 @@ def _property_to_row(p: Property) -> PropertyModel:
         property_type=p.property_type,
         found_date=p.found_date,
         area_name=p.area_name,
+        # -- new lite scalar fields --
+        title=g("title"),
+        price_display=g("price_display"),
+        short_price=g("short_price"),
+        price_change_amount=g("price_change_amount"),
+        price_change_percentage=g("price_change_percentage"),
+        acres_display=g("acres_display"),
+        beds=g("beds"),
+        baths=g("baths"),
+        half_baths=g("half_baths"),
+        home_sqft=g("home_sqft"),
+        property_types=g("property_types"),
+        property_type_bitmask=g("property_type_bitmask"),
+        status=g("status"),
+        has_house=g("has_house"),
+        listing_level=g("listing_level"),
+        county=g("county"),
+        state_abbreviation=g("state_abbreviation"),
+        lake=g("lake"),
+        region_name=g("region_name"),
+        image_count=g("image_count"),
+        has_video=g("has_video"),
+        has_virtual_tour=g("has_virtual_tour"),
+        # -- PropertyFull-only scalar fields (None on a lite Property) --
+        laf_property_id=g("laf_property_id"),
+        lw_property_id=g("lw_property_id"),
+        mls_id=g("mls_id"),
+        parcel_id=g("parcel_id"),
+        geocode_accuracy=g("geocode_accuracy"),
+        account_id=g("account_id"),
+        seller_id=g("seller_id"),
+        insert_date=g("insert_date"),
+        listing_date=g("listing_date"),
+        last_updated=g("last_updated"),
+        broker_company=g("broker_company"),
+        broker_url=g("broker_url"),
+        broker_website=g("broker_website"),
+        broker_email=g("broker_email"),
+        broker_license=g("broker_license"),
+        broker_city=g("broker_city"),
+        broker_state=g("broker_state"),
+        has_custom_map=g("has_custom_map"),
+        description=g("description"),
+        executive_summary=g("executive_summary"),
+        directions=g("directions"),
+        external_link=g("external_link"),
+        disclaimer=g("disclaimer"),
+        third_party_map_url=g("third_party_map_url"),
+        is_diamond=g("is_diamond"),
+        is_platinum=g("is_platinum"),
+        is_gold=g("is_gold"),
+        is_showcase=g("is_showcase"),
+        is_irrigated=g("is_irrigated"),
+        is_list_hub_listing=g("is_list_hub_listing"),
+        auction_is_online_only=g("auction_is_online_only"),
+        auction_id=g("auction_id"),
+        auction_title=g("auction_title"),
+        auction_start_date=g("auction_start_date"),
+        auction_end_date=g("auction_end_date"),
+        auction_bidding_url=g("auction_bidding_url"),
+        auction_info_url=g("auction_info_url"),
+        auction_address=g("auction_address"),
+        auction_city=g("auction_city"),
+        auction_state=g("auction_state"),
+        auction_timezone=g("auction_timezone"),
+        # -- phones flattened --
+        phones_office=g("phones").office if g("phones") else None,
+        phones_cell=g("phones").cell if g("phones") else None,
+        phones_fax=g("phones").fax if g("phones") else None,
+        phones_toll_free=g("phones").toll_free if g("phones") else None,
+        phones_preferred=g("phones").preferred if g("phones") else None,
+        phones_listing=g("phones").listing if g("phones") else None,
+        # -- nested objects as JSON --
+        price_history_json=_dump_list(g("price_history")),
+        highlights_json=_dump_list(g("highlights")),
+        media_json=_dump_obj(g("media")),
+        social_media_json=_dump_obj(g("social_media")),
+        broker_media_json=_dump_obj(g("broker_media")),
+        attachments_json=_dump_list(g("attachments")),
+        uploaded_seller_files_json=_dump_obj(g("uploaded_seller_files")),
+        land_star_awards_json=_dump_list(g("land_star_awards")),
     )
 
 
@@ -166,6 +269,30 @@ def _row_to_property(row: PropertyModel) -> Property:
         property_type=row.property_type or "residential_land",
         found_date=row.found_date,
         area_name=row.area_name,
+        # -- new lite scalar fields (read back if stored) --
+        title=getattr(row, "title", None),
+        price_display=getattr(row, "price_display", None),
+        short_price=getattr(row, "short_price", None),
+        price_change_amount=getattr(row, "price_change_amount", None),
+        price_change_percentage=getattr(row, "price_change_percentage", None),
+        acres_display=getattr(row, "acres_display", None),
+        beds=getattr(row, "beds", None),
+        baths=getattr(row, "baths", None),
+        half_baths=getattr(row, "half_baths", None),
+        home_sqft=getattr(row, "home_sqft", None),
+        property_types=getattr(row, "property_types", None),
+        property_type_bitmask=getattr(row, "property_type_bitmask", None),
+        status=getattr(row, "status", None),
+        has_house=getattr(row, "has_house", None),
+        listing_level=getattr(row, "listing_level", None),
+        county=getattr(row, "county", None),
+        state_abbreviation=getattr(row, "state_abbreviation", None),
+        zip=getattr(row, "zip_code", None) or None,
+        lake=getattr(row, "lake", None),
+        region_name=getattr(row, "region_name", None),
+        image_count=getattr(row, "image_count", None),
+        has_video=getattr(row, "has_video", None),
+        has_virtual_tour=getattr(row, "has_virtual_tour", None),
     )
 
 

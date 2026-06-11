@@ -26,7 +26,19 @@ import structlog
 from bs4 import BeautifulSoup
 from pydantic import ValidationError as PydanticValidationError
 
-from models.property import Property, PropertyDetails, SearchQuery
+from models.property import (
+    Attachment,
+    BrokerMedia,
+    LandStarAward,
+    MediaLinks,
+    Phones,
+    PriceHistoryEntry,
+    Property,
+    PropertyDetails,
+    PropertyFull,
+    SearchQuery,
+    SocialMedia,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -323,75 +335,151 @@ class LandcomFetcher:
                 continue
         return out
 
+    def build_property_details(
+        self, raw: Dict[str, Any], source: str = "json"
+    ) -> PropertyDetails:
+        """Build a full PropertyDetails from a raw JSON payload.
+
+        Maps the complete Land.com schema (via the shared full-field mapper)
+        plus the detail-only disclosure fields. Used when a structured JSON
+        payload is available (e.g. Apify or an embedded detail-page blob).
+        """
+        core = self._build_core_fields(raw)
+        extra = self._map_full_fields(raw)
+
+        phones = extra.pop("_phones")
+        media = extra.pop("_media")
+        social = extra.pop("_social_media")
+        broker_media = extra.pop("_broker_media")
+        attachments = extra.pop("_attachments")
+        price_history = extra.pop("_price_history")
+        awards = extra.pop("_land_star_awards")
+
+        data = {
+            **core,
+            **extra,
+            "phones": Phones(**phones),
+            "media": MediaLinks(**media),
+            "social_media": SocialMedia(**social),
+            "broker_media": BrokerMedia(**broker_media),
+            "attachments": [Attachment(**a) for a in attachments],
+            "price_history": [PriceHistoryEntry(**h) for h in price_history],
+            "land_star_awards": [LandStarAward(**a) for a in awards],
+            # detail-only disclosure fields
+            "description": self._str_or_none(raw.get("description")),
+            "tax_history": list(raw.get("tax_history") or raw.get("taxHistory") or []),
+            "school_district": self._str_or_none(
+                raw.get("school_district") or raw.get("schoolDistrict")
+            ),
+            "flood_zone": self._str_or_none(
+                raw.get("flood_zone") or raw.get("floodZone")
+            ),
+            "easements": raw.get("easements"),
+        }
+        try:
+            return PropertyDetails(**data)
+        except PydanticValidationError as exc:
+            raise PropertyValidationError(
+                f"Detail build failed ({source}): {exc}"
+            ) from exc
+
     async def get_property_details(self, property_id: str) -> PropertyDetails:
-        """Fetch and parse the full detail page for a property."""
+        """Fetch and parse the full detail page for a property.
+
+        Returns the complete PropertyDetails schema. If the detail page exposes
+        a structured JSON blob it is mapped in full; otherwise the HTML
+        fallback fills the fields it can scrape and leaves the rest as None.
+        """
         url = f"{LANDCOM_BASE}/property/{property_id}/"
         html = await self._with_retry(
             lambda: self._http_get(url), what="property_details"
         )
         soup = BeautifulSoup(html, "html.parser")
+
+        # Best-effort: some detail pages embed the full listing JSON in a
+        # <script type="application/json"> blob. If we find one with an id,
+        # map it in full; otherwise fall back to scraping individual fields.
+        embedded = self._extract_embedded_json(soup)
+        if embedded and (embedded.get("id") or embedded.get("property_id")):
+            embedded.setdefault("listing_url", url)
+            embedded.setdefault("property_id", property_id)
+            return self.build_property_details(embedded, source="detail-json")
+
+        # HTML fallback (sparse): scrape what we can, rest defaults to None.
         description = self._text_or_none(
             soup.select_one(".description, [data-testid='description']")
         ) or ""
         school = self._text_or_none(soup.select_one(".school-district"))
         flood = self._text_or_none(soup.select_one(".flood-zone"))
 
-        base = {
+        raw = {
             "property_id": property_id,
             "price": self._to_float(self._text_or_none(soup.select_one(".price"))) or 0.0,
             "acres": self._to_float(self._text_or_none(soup.select_one(".acres"))) or 0.0001,
             "lat": 0.0,
             "lon": 0.0,
             "address": self._text_or_none(soup.select_one("address")) or "",
-            "city": "",
-            "state": "",
-            "zip_code": "",
             "listing_url": url,
-            "broker_name": "",
-            "broker_phone": "",
-            "property_type": "residential_land",
-            "found_date": datetime.now(timezone.utc),
+            "description": description,
+            "school_district": school,
+            "flood_zone": flood,
         }
-        base["price_per_acre"] = base["price"] / base["acres"] if base["acres"] else 0.0
-        try:
-            return PropertyDetails(
-                **base,
-                description=description,
-                tax_history=[],
-                price_history=[],
-                school_district=school,
-                flood_zone=flood,
-                easements=None,
-            )
-        except PydanticValidationError as exc:
-            raise PropertyValidationError(
-                f"Detail parse failed for {property_id}: {exc}"
-            ) from exc
+        return self.build_property_details(raw, source="detail-html")
 
-    def normalize_raw_property(self, raw: Dict[str, Any], source: str) -> Property:
-        """Convert a raw API/HTML dict into a Property model.
+    @staticmethod
+    def _extract_embedded_json(soup: "BeautifulSoup") -> Optional[Dict[str, Any]]:
+        """Try to pull a listing JSON object from a <script> blob.
 
-        Missing fields default gracefully; price_per_acre is computed.
-        Raises PropertyValidationError if the result can't validate.
+        Best-effort and defensive: returns None if nothing parseable is found.
+        """
+        import json as _json
+
+        for script in soup.find_all("script"):
+            stype = (script.get("type") or "").lower()
+            if stype not in ("application/json", "application/ld+json"):
+                continue
+            text = script.string or script.get_text() or ""
+            text = text.strip()
+            if not text:
+                continue
+            try:
+                obj = _json.loads(text)
+            except (ValueError, TypeError):
+                continue
+            # Accept a dict that looks like a listing (has an id/price).
+            if isinstance(obj, dict) and (obj.get("id") or obj.get("price")):
+                return obj
+        return None
+
+    def _build_core_fields(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        """Build the lite-core field dict shared by lite and full normalizers.
+
+        Raises PropertyValidationError on missing id or unusable acreage.
         """
         price = self._to_float(raw.get("price")) or 0.0
         acres = self._to_float(raw.get("acres"))
         if not acres or acres <= 0:
             acres = self._to_float(raw.get("lotSize")) or 0.0
-        # Guard divide-by-zero; acres must be > 0 for the model.
         if acres <= 0:
             raise PropertyValidationError(
                 f"Property has no usable acreage: {raw.get('listing_url') or raw}"
             )
-        ppa = round(price / acres, 2) if acres else 0.0
+        # Prefer the API's own pricePerAcre when present, else compute it.
+        ppa = self._to_float(raw.get("pricePerAcre"))
+        if ppa is None:
+            ppa = round(price / acres, 2) if acres else 0.0
 
         lat = self._to_float(raw.get("lat") or raw.get("latitude")) or 0.0
         lon = self._to_float(raw.get("lon") or raw.get("longitude")) or 0.0
 
-        data = {
-            "property_id": str(
-                raw.get("property_id") or raw.get("id") or raw.get("listing_url") or ""
-            ),
+        property_id = str(
+            raw.get("property_id") or raw.get("id") or raw.get("listing_url") or ""
+        )
+        if not property_id:
+            raise PropertyValidationError("Property missing identifier")
+
+        return {
+            "property_id": property_id,
             "price": price,
             "acres": acres,
             "price_per_acre": ppa,
@@ -402,8 +490,14 @@ class LandcomFetcher:
             "state": raw.get("state") or "",
             "zip_code": str(raw.get("zip_code") or raw.get("zip") or ""),
             "listing_url": raw.get("listing_url") or raw.get("url") or "",
-            "broker_name": raw.get("broker_name") or raw.get("broker") or "",
-            "broker_phone": raw.get("broker_phone") or raw.get("phone") or "",
+            "broker_name": raw.get("broker_name")
+            or raw.get("brokerName")
+            or raw.get("broker")
+            or "",
+            "broker_phone": raw.get("broker_phone")
+            or raw.get("brokerPhone")
+            or raw.get("phone")
+            or "",
             "amenities": raw.get("amenities") or [],
             "images": raw.get("images") or [],
             "boundary_polygon": raw.get("boundary_polygon"),
@@ -415,10 +509,31 @@ class LandcomFetcher:
             "found_date": datetime.now(timezone.utc),
             "area_name": raw.get("area_name"),
         }
-        if not data["property_id"]:
-            raise PropertyValidationError("Property missing identifier")
+
+    def normalize_raw_property(self, raw: Dict[str, Any], source: str) -> Property:
+        """Convert a raw API/HTML dict into a (lite) Property model.
+
+        Missing fields default gracefully; price_per_acre is computed when the
+        payload doesn't supply it. Raises PropertyValidationError if the result
+        can't validate. The lite tier now also carries the cheap extended
+        fields (title, beds, status, etc.) when present in the payload.
+        """
+        core = self._build_core_fields(raw)
+
+        # Layer in only the cheap "lite" extras that the Property model exposes.
+        full_extra = self._map_full_fields(raw)
+        lite_keys = {
+            "title", "price_display", "short_price", "price_change_amount",
+            "price_change_percentage", "acres_display", "beds", "baths",
+            "half_baths", "home_sqft", "property_types", "property_type_bitmask",
+            "status", "has_house", "listing_level", "county",
+            "state_abbreviation", "zip", "lake", "region_name", "image_count",
+            "has_video", "has_virtual_tour",
+        }
+        core.update({k: full_extra[k] for k in lite_keys if k in full_extra})
+
         try:
-            return Property(**data)
+            return Property(**core)
         except PydanticValidationError as exc:
             raise PropertyValidationError(
                 f"Normalization failed ({source}): {exc}"
@@ -469,6 +584,257 @@ class LandcomFetcher:
             return None
 
     @staticmethod
+    def _to_signed_float(value: Any) -> Optional[float]:
+        """Like _to_float but preserves a leading minus sign.
+
+        Used for fields that can be negative (e.g. priceChangeAmount,
+        priceChangePercentage), where stripping '-' would flip the meaning.
+        """
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        s = str(value).strip()
+        neg = s.startswith("-")
+        cleaned = "".join(c for c in s if c.isdigit() or c == ".")
+        if not cleaned:
+            return None
+        try:
+            f = float(cleaned)
+            return -f if neg else f
+        except ValueError:
+            return None
+
+    @staticmethod
     def _to_int(value: Any) -> Optional[int]:
         f = LandcomFetcher._to_float(value)
         return int(f) if f is not None else None
+
+    @staticmethod
+    def _to_bool(value: Any) -> Optional[bool]:
+        """Coerce common truthy/falsy representations to bool, else None."""
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        s = str(value).strip().lower()
+        if s in {"true", "1", "yes", "y"}:
+            return True
+        if s in {"false", "0", "no", "n", ""}:
+            return False
+        return None
+
+    @staticmethod
+    def _str_or_none(value: Any) -> Optional[str]:
+        """Return a trimmed string, or None for missing/empty values."""
+        if value is None:
+            return None
+        s = str(value).strip()
+        return s or None
+
+    def _map_full_fields(self, raw: Dict[str, Any]) -> Dict[str, Any]:
+        """Map the full camelCase Land.com JSON to snake_case model kwargs.
+
+        Returns only the *extended* fields (everything beyond the lite core);
+        callers merge this on top of the lite mapping. Every value is optional
+        and defaults to None/empty, so a sparse payload never raises.
+
+        Nested objects are mapped into their sub-model kwargs; the caller wraps
+        them in the corresponding Pydantic sub-model.
+        """
+        f, i, b, s = (
+            self._to_float,
+            self._to_int,
+            self._to_bool,
+            self._str_or_none,
+        )
+
+        # Nested: phones
+        phones_raw = raw.get("phones") or {}
+        phones = {
+            "office": s(phones_raw.get("office")),
+            "cell": s(phones_raw.get("cell")),
+            "fax": s(phones_raw.get("fax")),
+            "toll_free": s(phones_raw.get("tollFree")),
+            "preferred": s(phones_raw.get("preferred")),
+            "listing": s(phones_raw.get("listing")),
+        }
+
+        # Nested: media
+        media_raw = raw.get("media") or {}
+        media = {
+            "youtube": s(media_raw.get("youtube")),
+            "matterport": s(media_raw.get("matterport")),
+            "vimeo": s(media_raw.get("vimeo")),
+            "kuula": s(media_raw.get("kuula")),
+            "virtual_tour_link": s(media_raw.get("virtualTourLink")),
+        }
+
+        # Nested: socialMedia
+        social_raw = raw.get("socialMedia") or {}
+        social = {
+            "video": s(social_raw.get("video")),
+            "linkedin": s(social_raw.get("linkedin")),
+            "facebook": s(social_raw.get("facebook")),
+            "instagram": s(social_raw.get("instagram")),
+        }
+
+        # Nested: brokerMedia
+        bmedia_raw = raw.get("brokerMedia") or {}
+        broker_media = {
+            "youtube": s(bmedia_raw.get("youtube")),
+            "matterport": s(bmedia_raw.get("matterport")),
+            "vimeo": s(bmedia_raw.get("vimeo")),
+            "kuula": s(bmedia_raw.get("kuula")),
+        }
+
+        # Nested lists: attachments, priceHistory, landStarAwards
+        attachments = [
+            {
+                "caption": s(a.get("caption")),
+                "url": s(a.get("url")),
+                "filename": s(a.get("filename")),
+            }
+            for a in (raw.get("attachments") or [])
+            if isinstance(a, dict)
+        ]
+        price_history = [
+            {
+                "date": s(h.get("date")),
+                "price": f(h.get("price")),
+                "price_delta": self._to_signed_float(h.get("priceDelta")),
+            }
+            for h in (raw.get("priceHistory") or [])
+            if isinstance(h, dict)
+        ]
+        awards = [
+            {"quarter": i(a.get("quarter")), "year": i(a.get("year"))}
+            for a in (raw.get("landStarAwards") or [])
+            if isinstance(a, dict)
+        ]
+
+        return {
+            # lite extras (also useful in lists)
+            "title": s(raw.get("title")),
+            "price_display": s(raw.get("priceDisplay")),
+            "short_price": s(raw.get("shortPrice")),
+            "price_change_amount": self._to_signed_float(raw.get("priceChangeAmount")),
+            "price_change_percentage": self._to_signed_float(
+                raw.get("priceChangePercentage")
+            ),
+            "acres_display": s(raw.get("acresDisplay")),
+            "beds": i(raw.get("beds")),
+            "baths": i(raw.get("baths")),
+            "half_baths": i(raw.get("halfBaths")),
+            "home_sqft": i(raw.get("homeSqft")),
+            "property_types": s(raw.get("propertyTypes")),
+            "property_type_bitmask": i(raw.get("propertyTypeBitmask")),
+            "status": s(raw.get("status")),
+            "has_house": b(raw.get("hasHouse")),
+            "listing_level": i(raw.get("listingLevel")),
+            "county": s(raw.get("county")),
+            "state_abbreviation": s(raw.get("stateAbbreviation")),
+            "zip": s(raw.get("zip")),
+            "lake": s(raw.get("lake")),
+            "region_name": s(raw.get("regionName")),
+            "image_count": i(raw.get("imageCount")),
+            "has_video": b(raw.get("hasVideo")),
+            "has_virtual_tour": b(raw.get("hasVirtualTour")),
+            # internal IDs
+            "laf_property_id": i(raw.get("lafPropertyId")),
+            "lw_property_id": i(raw.get("lwPropertyId")),
+            "mls_id": s(raw.get("mlsId")),
+            "parcel_id": s(raw.get("parcelId")),
+            "geocode_accuracy": i(raw.get("geocodeAccuracy")),
+            "account_id": i(raw.get("accountId")),
+            "seller_id": i(raw.get("sellerId")),
+            # dates
+            "insert_date": s(raw.get("insertDate")),
+            "listing_date": s(raw.get("listingDate")),
+            "last_updated": s(raw.get("lastUpdated")),
+            # extended broker / contact
+            "broker_company": s(raw.get("brokerCompany")),
+            "broker_url": s(raw.get("brokerUrl")),
+            "broker_website": s(raw.get("brokerWebsite")),
+            "broker_email": s(raw.get("brokerEmail")),
+            "broker_license": s(raw.get("brokerLicense")),
+            "broker_city": s(raw.get("brokerCity")),
+            "broker_state": s(raw.get("brokerState")),
+            # media / features
+            "has_custom_map": b(raw.get("hasCustomMap")),
+            "executive_summary": s(raw.get("executiveSummary")),
+            "directions": s(raw.get("directions")),
+            "external_link": s(raw.get("externalLink")),
+            "disclaimer": s(raw.get("disclaimer")),
+            "third_party_map_url": s(raw.get("thirdPartyMapUrl")),
+            # flags
+            "is_diamond": b(raw.get("isDiamond")),
+            "is_platinum": b(raw.get("isPlatinum")),
+            "is_gold": b(raw.get("isGold")),
+            "is_showcase": b(raw.get("isShowcase")),
+            "is_irrigated": b(raw.get("isIrrigated")),
+            "is_list_hub_listing": b(raw.get("isListHubListing")),
+            # auction
+            "auction_id": s(raw.get("auctionId")),
+            "auction_title": s(raw.get("auctionTitle")),
+            "auction_start_date": s(raw.get("auctionStartDate")),
+            "auction_end_date": s(raw.get("auctionEndDate")),
+            "auction_bidding_url": s(raw.get("auctionBiddingUrl")),
+            "auction_info_url": s(raw.get("auctionInfoUrl")),
+            "auction_address": s(raw.get("auctionAddress")),
+            "auction_city": s(raw.get("auctionCity")),
+            "auction_state": s(raw.get("auctionState")),
+            "auction_timezone": s(raw.get("auctionTimezone")),
+            "auction_is_online_only": b(raw.get("auctionIsOnlineOnly")),
+            # nested
+            "highlights": list(raw.get("highlights") or []),
+            "_phones": phones,
+            "_media": media,
+            "_social_media": social,
+            "_broker_media": broker_media,
+            "_attachments": attachments,
+            "_price_history": price_history,
+            "_land_star_awards": awards,
+            "uploaded_seller_files": raw.get("uploadedSellerFiles"),
+        }
+
+    def normalize_full_property(
+        self, raw: Dict[str, Any], source: str
+    ) -> PropertyFull:
+        """Convert a raw payload into the complete PropertyFull schema.
+
+        Builds the lite core first (reusing normalize_raw_property's logic via
+        a shared core), then layers every extended field on top. Missing data
+        becomes None; only a missing id or unusable acreage raises.
+        """
+        core = self._build_core_fields(raw)  # may raise PropertyValidationError
+        extra = self._map_full_fields(raw)
+
+        # Pop nested dicts and wrap them in their sub-models.
+        phones = extra.pop("_phones")
+        media = extra.pop("_media")
+        social = extra.pop("_social_media")
+        broker_media = extra.pop("_broker_media")
+        attachments = extra.pop("_attachments")
+        price_history = extra.pop("_price_history")
+        awards = extra.pop("_land_star_awards")
+
+        data = {
+            **core,
+            **extra,
+            "phones": Phones(**phones),
+            "media": MediaLinks(**media),
+            "social_media": SocialMedia(**social),
+            "broker_media": BrokerMedia(**broker_media),
+            "attachments": [Attachment(**a) for a in attachments],
+            "price_history": [PriceHistoryEntry(**h) for h in price_history],
+            "land_star_awards": [LandStarAward(**a) for a in awards],
+        }
+        try:
+            return PropertyFull(**data)
+        except PydanticValidationError as exc:
+            raise PropertyValidationError(
+                f"Full normalization failed ({source}): {exc}"
+            ) from exc

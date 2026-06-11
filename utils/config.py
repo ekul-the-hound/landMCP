@@ -25,8 +25,9 @@ class Settings(BaseSettings):
     )
 
     # Data source credentials
+    # Apify is OPTIONAL and paid; when this is empty the fetcher uses the
+    # free direct-scraping path instead.
     apify_api_key: str = ""
-    landcom_api_key: str = ""
     proxy_url: str = ""
 
     # Storage + logging

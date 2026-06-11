@@ -54,10 +54,59 @@ class DatabaseSession:
         return self._engine
 
     async def create_all(self) -> None:
-        """Create all tables defined on the ORM Base."""
+        """Create all tables defined on the ORM Base, then migrate columns.
+
+        ``create_all`` only creates *missing tables*; it never alters an
+        existing table. So after it runs we also reconcile the ``properties``
+        table's columns against the current model (see ``migrate_properties_table``)
+        to pick up newly-added fields without dropping data.
+        """
         async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
         logger.info("database_tables_created")
+        await self.migrate_properties_table()
+
+    async def migrate_properties_table(self) -> None:
+        """Add any columns present on PropertyModel but missing in the DB.
+
+        Idempotent and non-destructive: introspects the live ``properties``
+        table, computes which model columns are absent, and issues
+        ``ALTER TABLE ... ADD COLUMN`` for each. Existing rows and data are
+        untouched; new columns are added nullable so old rows get NULLs.
+        """
+        from sqlalchemy import text
+
+        from database.models import PropertyModel
+
+        def _existing_columns(sync_conn) -> set[str]:
+            rows = sync_conn.exec_driver_sql(
+                "PRAGMA table_info(properties)"
+            ).fetchall()
+            return {r[1] for r in rows}  # r[1] = column name
+
+        async with self._engine.begin() as conn:
+            existing = await conn.run_sync(_existing_columns)
+            if not existing:
+                # Table doesn't exist yet (create_all should have made it);
+                # nothing to migrate.
+                return
+
+            added = []
+            for col in PropertyModel.__table__.columns:
+                if col.name in existing:
+                    continue
+                # Map the SQLAlchemy type to a SQLite column type.
+                sqlite_type = col.type.compile(dialect=self._engine.dialect)
+                ddl = (
+                    f'ALTER TABLE properties ADD COLUMN "{col.name}" {sqlite_type}'
+                )
+                await conn.exec_driver_sql(ddl)
+                added.append(col.name)
+
+        if added:
+            logger.info("properties_table_migrated", added_columns=added, count=len(added))
+        else:
+            logger.debug("properties_table_up_to_date")
 
     @asynccontextmanager
     async def session(self) -> AsyncGenerator[AsyncSession, None]:
