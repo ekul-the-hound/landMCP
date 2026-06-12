@@ -253,6 +253,21 @@ async def test_search_land_mocked():
 
 
 @pytest.mark.asyncio
+async def test_search_retail_uses_retail_type():
+    s = CrexiScraper(jitter=False)
+    captured = {}
+
+    async def fake_get(url):
+        captured["url"] = url
+        return ""  # empty page ends pagination immediately
+
+    with patch.object(s, "_http_get", new=fake_get):
+        props = await s.search_retail("Dallas", min_sf=2000, max_sf=20000, max_price=1500000)
+    assert props == []
+    assert "type=retail" in captured["url"]
+
+
+@pytest.mark.asyncio
 async def test_get_property_details_mocked():
     s = CrexiScraper(jitter=False)
     # detail page also carries a card so the base normalizes

@@ -1,7 +1,7 @@
 # real-estate-mcp
 
 A comprehensive real-estate data MCP (Model Context Protocol) server that scrapes
-listings and market data from four sources and exposes them as fourteen tools any
+listings and market data from four sources and exposes them as fifteen tools any
 MCP client (Claude Desktop, an IDE plugin, a custom client) can call.
 
 **Runs free out of the box.** Every source is scraped directly — no API keys are
@@ -21,7 +21,7 @@ On top of the raw listings it computes per-area price statistics, scores parcels
 for how underpriced they are relative to comparable listings, flags parcels in a
 city's commutable outskirts, and pulls commercial submarket statistics.
 
-## MCP tools (14 total)
+## MCP tools (15 total)
 
 ### Land.com tools (10)
 
@@ -38,7 +38,7 @@ city's commutable outskirts, and pulls commercial submarket statistics.
 | 9 | `get_candidates` | Get recent finds (not saved) |
 | 10 | `get_map_markers` | Get markers for map display |
 
-### CRE tools (4)
+### CRE tools (5)
 
 | # | Tool | Description |
 |---|------|-------------|
@@ -46,6 +46,7 @@ city's commutable outskirts, and pulls commercial submarket statistics.
 | 12 | `get_market_data` | Fetch CoStar market statistics |
 | 13 | `get_cre_property_details` | Get full commercial property details |
 | 14 | `search_all_real_estate` | Search ALL sources (land + commercial) |
+| 15 | `get_cre_candidates` | Get stored commercial listings from past searches (no re-scrape) |
 
 ## Architecture
 
@@ -64,7 +65,7 @@ The system is organized in layers:
 - **Location** (`services/location_service.py`) — geocoding, distance, and
   drive-time estimation (free OpenStreetMap Nominatim + OSRM by default).
 - **Database** (`database/`) — async SQLAlchemy over SQLite (stores Land.com
-  listings, scans, and saved properties).
+  listings, scans, saved properties, and commercial listings from Crexi/LoopNet).
 - **Server** (`servers/mcp_server.py`) — FastMCP server ("real-estate-mcp")
   exposing the tools over stdio.
 
@@ -203,7 +204,8 @@ direct scraping for listings and OpenStreetMap for geocoding/routing.
 | `search_cre` | `area`, `property_type`, `min_sf`, `max_sf`, `max_price` | Searches Crexi + LoopNet for commercial properties (industrial, office, retail); merged listings + sources. |
 | `get_market_data` | `area`, `property_type` | Fetches market data from CoStar (vacancy, absorption, rent growth, asking rent, available space). |
 | `get_cre_property_details` | `property_id`, `source` (`"crexi"`/`"loopnet"`) | Full commercial detail (taxes, zoning, docks, ceiling height, etc.). |
-| `search_all_real_estate` | `area`, `min_sf`, `max_sf`, `max_price` | Searches Land.com + Crexi + LoopNet for all property types; land + commercial listings. |
+| `search_all_real_estate` | `area`, `min_sf`, `max_sf`, `max_price`, `min_acres=None`, `max_acres=None` | Searches Land.com + Crexi + LoopNet. Commercial filtered by square footage; Land.com by acreage (separate bounds). Returns land + commercial listings. |
+| `get_cre_candidates` | `area=None`, `source=None` | Returns commercial listings persisted by earlier `search_cre`/`search_all_real_estate` calls, without re-scraping. Optional area/source filters. |
 
 ### Underprice scoring
 
@@ -227,8 +229,9 @@ pip install pytest pytest-asyncio pytest-cov
 python -m pytest tests/
 ```
 
-The test suite covers all fourteen tools, the services (land fetcher, the
-Crexi / LoopNet / CoStar scrapers), the database layer, and the utilities.
+The test suite covers all fifteen tools, the services (land fetcher, the
+Crexi / LoopNet / CoStar scrapers), the database layer (including commercial
+persistence), and the utilities.
 External I/O (scraping, Apify, HTTP, routing) is mocked, so the suite runs fully
 offline.
 
@@ -244,6 +247,10 @@ offline.
   particular is a paid product; using credentials does not waive its terms. You
   are responsible for how you use it.
 - The optional Apify backend requires your own paid Apify account and key.
+- **Commercial results are intentionally not deduplicated across sources.** A
+  property listed on both Crexi and LoopNet appears once per source (stored as
+  separate rows keyed by `source:property_id`), so you can compare the two
+  sites' figures and catch a listing where one site has the wrong number.
 - `get_property_details` and `get_cre_property_details` fetch live each call; the
   local schema stores Land.com summary rows, not extended detail or commercial
   listings.

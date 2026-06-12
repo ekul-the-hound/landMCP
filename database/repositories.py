@@ -17,7 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 import structlog
 
-from database.models import PropertyModel, SavedPropertyModel, ScanModel
+from database.models import (
+    CommercialPropertyModel,
+    PropertyModel,
+    SavedPropertyModel,
+    ScanModel,
+)
 from models.property import SearchQuery
 
 logger = structlog.get_logger(__name__)
@@ -233,3 +238,83 @@ class ScanRepository:
         await self._s.flush()
         logger.debug("scan_added", scan_id=scan.scan_id)
         return scan
+
+
+class CommercialPropertyRepository:
+    """CRUD and query operations for commercial listings (Crexi / LoopNet).
+
+    Mirrors PropertyRepository but keyed on ``row_key`` = "{source}:{property_id}"
+    so the same listing id from two sources is stored as two rows (no cross-source
+    dedup — price discrepancies between sources are intentionally preserved).
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    @staticmethod
+    def row_key(source: str, property_id: str) -> str:
+        return f"{source}:{property_id}"
+
+    async def get_by_row_key(self, row_key: str) -> Optional[CommercialPropertyModel]:
+        result = await self._s.execute(
+            select(CommercialPropertyModel).where(
+                CommercialPropertyModel.row_key == row_key
+            )
+        )
+        return result.scalar_one_or_none()
+
+    async def get_all(self) -> List[CommercialPropertyModel]:
+        result = await self._s.execute(select(CommercialPropertyModel))
+        return list(result.scalars().all())
+
+    async def get_by_area(self, area: str) -> List[CommercialPropertyModel]:
+        result = await self._s.execute(
+            select(CommercialPropertyModel).where(
+                CommercialPropertyModel.area_name == area
+            )
+        )
+        return list(result.scalars().all())
+
+    async def get_by_source(self, source: str) -> List[CommercialPropertyModel]:
+        result = await self._s.execute(
+            select(CommercialPropertyModel).where(
+                CommercialPropertyModel.source == source
+            )
+        )
+        return list(result.scalars().all())
+
+    async def upsert(
+        self, model: CommercialPropertyModel
+    ) -> CommercialPropertyModel:
+        """Insert or update by ``row_key`` (uses merge on the unique handle).
+
+        The caller is expected to have set ``row_key``. Existing rows are
+        updated in place so re-running a search refreshes price/fields rather
+        than erroring on the unique constraint.
+        """
+        existing = await self.get_by_row_key(model.row_key)
+        if existing is None:
+            self._s.add(model)
+            await self._s.flush()
+            logger.debug("commercial_added", row_key=model.row_key)
+            return model
+        # Update mutable fields on the existing row.
+        for col in (
+            "price", "listing_url", "square_feet", "price_per_sf", "acres",
+            "price_per_acre", "cap_rate", "noi", "year_built", "address",
+            "city", "state", "zip_code", "lat", "lon", "broker_name",
+            "broker_phone", "property_type", "sub_type", "title", "status",
+            "images", "area_name", "found_date",
+        ):
+            setattr(existing, col, getattr(model, col))
+        await self._s.flush()
+        logger.debug("commercial_updated", row_key=model.row_key)
+        return existing
+
+    async def delete(self, row_key: str) -> bool:
+        result = await self._s.execute(
+            sa_delete(CommercialPropertyModel).where(
+                CommercialPropertyModel.row_key == row_key
+            )
+        )
+        return result.rowcount > 0

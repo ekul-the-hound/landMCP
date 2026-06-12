@@ -33,12 +33,14 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 
 from database.db import create_database, get_database
-from database.models import PropertyModel, ScanModel
+from database.models import CommercialPropertyModel, PropertyModel, ScanModel
 from database.repositories import (
+    CommercialPropertyRepository,
     PropertyRepository,
     SavedPropertyRepository,
     ScanRepository,
 )
+from models.commercial import CommercialProperty
 from models.property import (
     MapMarker,
     Property,
@@ -62,6 +64,7 @@ from models.schemas import (
     GetMarketDataOutput,
     GetCREPropertyDetailsOutput,
     SearchAllRealEstateOutput,
+    GetCRECandidatesOutput,
 )
 from services.landcom_fetcher import FetcherError, LandcomFetcher
 from services.crexi_scraper import CrexiScraper, CrexiError
@@ -343,6 +346,97 @@ async def _store_properties(props: List[Property]) -> None:
                 row = _property_to_row(p)
                 row.id = existing.id
                 await repo.update(row)
+
+
+def _commercial_to_row(
+    p: CommercialProperty, area_name: Optional[str] = None
+) -> CommercialPropertyModel:
+    """Convert a CommercialProperty into its ORM row (row_key = source:id)."""
+    return CommercialPropertyModel(
+        row_key=CommercialPropertyRepository.row_key(p.source, p.property_id),
+        property_id=p.property_id,
+        source=p.source,
+        price=p.price,
+        listing_url=p.listing_url,
+        square_feet=p.square_feet,
+        price_per_sf=p.price_per_sf,
+        acres=p.acres,
+        price_per_acre=p.price_per_acre,
+        cap_rate=p.cap_rate,
+        noi=p.noi,
+        year_built=p.year_built,
+        address=p.address,
+        city=p.city,
+        state=p.state,
+        zip_code=p.zip_code,
+        lat=p.lat,
+        lon=p.lon,
+        broker_name=p.broker_name,
+        broker_phone=p.broker_phone,
+        property_type=p.property_type,
+        sub_type=p.sub_type,
+        title=p.title,
+        status=p.status,
+        images=json.dumps(p.images or []),
+        area_name=area_name,
+        found_date=p.found_date,
+    )
+
+
+def _row_to_commercial(row: CommercialPropertyModel) -> CommercialProperty:
+    """Convert a stored commercial row back into a CommercialProperty."""
+    try:
+        images = json.loads(row.images) if row.images else []
+    except (ValueError, TypeError):
+        images = []
+    return CommercialProperty(
+        property_id=row.property_id,
+        price=row.price,
+        listing_url=row.listing_url,
+        square_feet=row.square_feet,
+        price_per_sf=row.price_per_sf,
+        acres=row.acres,
+        price_per_acre=row.price_per_acre,
+        cap_rate=row.cap_rate,
+        noi=row.noi,
+        year_built=row.year_built,
+        address=row.address,
+        city=row.city,
+        state=row.state,
+        zip_code=row.zip_code,
+        lat=row.lat,
+        lon=row.lon,
+        broker_name=row.broker_name,
+        broker_phone=row.broker_phone,
+        property_type=row.property_type,
+        sub_type=row.sub_type,
+        title=row.title,
+        status=row.status,
+        images=images,
+        source=row.source,
+        found_date=row.found_date,
+    )
+
+
+async def _store_commercial(
+    props: List[CommercialProperty], area_name: Optional[str] = None
+) -> None:
+    """Upsert a batch of commercial listings, keyed on (source, property_id).
+
+    No cross-source dedup: a listing on both Crexi and LoopNet is stored as two
+    rows so price discrepancies stay visible. Storage failures are swallowed
+    (logged) so a DB hiccup never fails an otherwise-successful search.
+    """
+    if not props:
+        return
+    try:
+        svc = await _svc()
+        async with svc.db.session() as session:
+            repo = CommercialPropertyRepository(session)
+            for p in props:
+                await repo.upsert(_commercial_to_row(p, area_name=area_name))
+    except Exception as exc:  # storage is best-effort; don't fail the search
+        logger.warning("commercial_store_failed", error=str(exc))
 
 
 # --------------------------------------------------------------------------
@@ -716,20 +810,21 @@ async def _search_crexi(
 ) -> List:
     """Run the appropriate Crexi search for a property type.
 
-    Crexi exposes dedicated industrial / office / land methods. Each supported
-    type maps to a concrete call; "retail" (which Crexi has no dedicated method
-    for here) falls back to the office search as the closest generic commercial
-    path. For land, the sf bounds are reused as acreage bounds.
+    Crexi exposes dedicated industrial / office / retail / land methods, each
+    mapping to a concrete call. For land, the sf bounds are reused as acreage
+    bounds. Any unrecognized type falls back to the office search as the closest
+    generic commercial path.
     """
     if property_type == "industrial":
         return await svc.crexi.search_industrial(area, min_sf, max_sf, max_price)
     if property_type == "office":
         return await svc.crexi.search_office(area, min_sf, max_sf, max_price)
+    if property_type == "retail":
+        return await svc.crexi.search_retail(area, min_sf, max_sf, max_price)
     if property_type == "land":
         # Crexi land search is acreage-based; reuse min_sf/max_sf as acre bounds.
         return await svc.crexi.search_land(area, min_sf, max_sf, max_price)
-    # retail (or anything else Crexi lacks a dedicated method for): use office
-    # search as the closest generic commercial path.
+    # Unknown type: use office search as the closest generic commercial path.
     return await svc.crexi.search_office(area, min_sf, max_sf, max_price)
 
 
@@ -793,6 +888,7 @@ async def search_cre(
         first_err = next(r for r in results if isinstance(r, Exception))
         raise ToolError(f"search_cre: all sources failed: {first_err}")
 
+    await _store_commercial(merged, area_name=area)
     return SearchCREOutput(
         properties=merged, total_count=len(merged), sources=sources
     )
@@ -874,6 +970,8 @@ async def search_all_real_estate(
     min_sf: float,
     max_sf: float,
     max_price: float,
+    min_acres: Optional[float] = None,
+    max_acres: Optional[float] = None,
 ) -> SearchAllRealEstateOutput:
     """Searches Land.com + Crexi + LoopNet for all property types.
 
@@ -882,20 +980,32 @@ async def search_all_real_estate(
     listings separately. Sources that fail are omitted from ``sources`` rather
     than failing the whole call, unless every source fails.
 
+    Land and commercial use different size units, so they take separate bounds:
+    the commercial search is filtered by square footage (``min_sf``/``max_sf``)
+    while the Land.com search is filtered by acreage (``min_acres``/``max_acres``).
+    Acreage bounds are optional; when omitted, land is constrained by price only.
+
     Args:
         area: Location string to search across all sources.
         min_sf: Minimum building square footage for the commercial search.
         max_sf: Maximum building square footage for the commercial search.
-        max_price: Maximum asking price in USD.
+        max_price: Maximum asking price in USD (applies to all sources).
+        min_acres: Minimum acreage for the Land.com search (optional).
+        max_acres: Maximum acreage for the Land.com search (optional).
     Returns:
         SearchAllRealEstateOutput with land_properties, commercial_properties,
         a combined total_count, and the list of successful sources.
     """
     svc = await _svc()
 
-    # Land.com search uses acreage bounds; sf bounds don't map to acres, so the
-    # land query is left acreage-unbounded and constrained by price only.
-    land_query = SearchQuery(area=area, max_price=max_price, area_type="city")
+    # Land.com is acreage-based; pass acreage bounds through (SearchQuery requires
+    # acreage values to be > 0, so only forward positive bounds).
+    land_kwargs = {"area": area, "max_price": max_price, "area_type": "city"}
+    if min_acres is not None and min_acres > 0:
+        land_kwargs["min_acres"] = min_acres
+    if max_acres is not None and max_acres > 0:
+        land_kwargs["max_acres"] = max_acres
+    land_query = SearchQuery(**land_kwargs)
 
     async def _land() -> List[Property]:
         props = await svc.fetcher.search_landcom(land_query)
@@ -953,12 +1063,47 @@ async def search_all_real_estate(
         )
         raise ToolError(f"search_all_real_estate: all sources failed: {first_err}")
 
+    await _store_commercial(commercial, area_name=area)
     return SearchAllRealEstateOutput(
         land_properties=land_props,
         commercial_properties=commercial,
         total_count=len(land_props) + len(commercial),
         sources=sources,
     )
+
+
+@mcp.tool()
+@tool_handler
+async def get_cre_candidates(
+    area: Optional[str] = None, source: Optional[str] = None
+) -> GetCRECandidatesOutput:
+    """Return previously-found commercial listings stored from past searches.
+
+    The commercial equivalent of ``get_candidates`` for land: it reads the
+    listings that ``search_cre`` / ``search_all_real_estate`` persisted, without
+    hitting Crexi or LoopNet again. Optionally filter by ``area`` (the area a
+    listing was found under) and/or ``source`` ("crexi" or "loopnet").
+
+    Args:
+        area: Restrict to listings stored under this area name (optional).
+        source: Restrict to one source, "crexi" or "loopnet" (optional).
+    Returns:
+        GetCRECandidatesOutput with the stored commercial properties and count.
+    """
+    svc = await _svc()
+    async with svc.db.session() as session:
+        repo = CommercialPropertyRepository(session)
+        if area is not None:
+            rows = await repo.get_by_area(area)
+        elif source is not None:
+            rows = await repo.get_by_source(source.strip().lower())
+        else:
+            rows = await repo.get_all()
+        # When both filters are supplied, apply source as a secondary filter.
+        if area is not None and source is not None:
+            rows = [r for r in rows if r.source == source.strip().lower()]
+        props = [_row_to_commercial(r) for r in rows]
+    return GetCRECandidatesOutput(properties=props, total_count=len(props))
 
 
 # --------------------------------------------------------------------------

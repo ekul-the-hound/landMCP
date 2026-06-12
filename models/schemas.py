@@ -190,6 +190,8 @@ class SearchAllRealEstateInput(_Schema):
     min_sf: float = Field(..., ge=0)
     max_sf: float = Field(..., ge=0)
     max_price: float = Field(..., ge=0)
+    min_acres: Optional[float] = Field(default=None, ge=0)
+    max_acres: Optional[float] = Field(default=None, ge=0)
 
 
 class SearchAllRealEstateOutput(_Schema):
@@ -197,3 +199,14 @@ class SearchAllRealEstateOutput(_Schema):
     commercial_properties: List[CommercialProperty]
     total_count: int = Field(..., ge=0)
     sources: List[str]
+
+
+# --- get_cre_candidates ----------------------------------------------------
+class GetCRECandidatesInput(_Schema):
+    area: Optional[str] = None
+    source: Optional[str] = None
+
+
+class GetCRECandidatesOutput(_Schema):
+    properties: List[CommercialProperty]
+    total_count: int = Field(..., ge=0)

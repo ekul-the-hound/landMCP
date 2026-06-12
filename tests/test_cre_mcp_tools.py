@@ -59,6 +59,9 @@ def stub_services(monkeypatch):
     fake.crexi.search_office = AsyncMock(
         return_value=[_commercial("cx-2", "crexi", "office")]
     )
+    fake.crexi.search_retail = AsyncMock(
+        return_value=[_commercial("cx-3", "crexi", "retail")]
+    )
     fake.crexi.search_land = AsyncMock(return_value=[])
     fake.crexi.get_property_details = AsyncMock(
         return_value=CommercialPropertyDetail(
@@ -123,6 +126,15 @@ async def test_search_cre_office_uses_office_method(stub_services):
     out = await srv.search_cre("Austin", "office", 5_000, 50_000, 3_000_000)
     stub_services.crexi.search_office.assert_awaited_once()
     assert any(p.property_type == "office" for p in out.properties)
+
+
+@pytest.mark.asyncio
+async def test_search_cre_retail_uses_retail_method(stub_services):
+    # Retail must hit Crexi's dedicated retail search, NOT fall back to office.
+    out = await srv.search_cre("Dallas", "retail", 2_000, 20_000, 1_500_000)
+    stub_services.crexi.search_retail.assert_awaited_once()
+    stub_services.crexi.search_office.assert_not_awaited()
+    assert any(p.property_type == "retail" for p in out.properties)
 
 
 @pytest.mark.asyncio

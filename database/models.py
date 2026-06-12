@@ -147,6 +147,78 @@ class PropertyModel(Base):
         return f"<PropertyModel {self.property_id} ${self.price:,.0f} {self.acres}ac>"
 
 
+class CommercialPropertyModel(Base):
+    """Persisted commercial listing (Crexi / LoopNet).
+
+    Kept deliberately separate from PropertyModel: commercial listings are
+    measured in square feet with cap rate / NOI rather than the required
+    acreage of the land schema. The natural key is (source, property_id) — the
+    same listing id can appear on both Crexi and LoopNet, and we intentionally
+    keep both rows so price discrepancies between sources stay visible (no
+    cross-source dedup). ``row_key`` stores "{source}:{property_id}" as the
+    unique handle the tools use.
+    """
+
+    __tablename__ = "commercial_properties"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    row_key: Mapped[str] = mapped_column(
+        String(160), unique=True, index=True, nullable=False
+    )  # "{source}:{property_id}"
+    property_id: Mapped[str] = mapped_column(String(120), index=True, nullable=False)
+    source: Mapped[str] = mapped_column(String(40), index=True, nullable=False)
+
+    price: Mapped[float] = mapped_column(Float, nullable=False)
+    listing_url: Mapped[str] = mapped_column(String(500), default="")
+
+    # size / pricing
+    square_feet: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_per_sf: Mapped[float | None] = mapped_column(Float, nullable=True)
+    acres: Mapped[float | None] = mapped_column(Float, nullable=True)
+    price_per_acre: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    # investment metrics
+    cap_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    noi: Mapped[float | None] = mapped_column(Float, nullable=True)
+    year_built: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # location
+    address: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    state: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    zip_code: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    # broker
+    broker_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    broker_phone: Mapped[str | None] = mapped_column(String(50), nullable=True)
+
+    # classification
+    property_type: Mapped[str] = mapped_column(String(50), default="", index=True)
+    sub_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+
+    # misc
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    images: Mapped[str] = mapped_column(Text, default="[]")  # JSON array
+    area_name: Mapped[str | None] = mapped_column(
+        String(100), nullable=True, index=True
+    )
+    found_date: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=_utcnow, onupdate=_utcnow
+    )
+
+    def __repr__(self) -> str:  # pragma: no cover - debug aid
+        return (
+            f"<CommercialPropertyModel {self.row_key} "
+            f"${self.price:,.0f} {self.property_type}>"
+        )
+
+
 class SavedPropertyModel(Base):
     __tablename__ = "saved_properties"
 

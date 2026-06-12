@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HTTP entry point for the Land.com MCP server (for ChatGPT / remote clients).
+"""HTTP entry point for the real-estate-mcp server (for ChatGPT / remote clients).
 
 This runs the same FastMCP server you use over stdio, exposed over streamable
 HTTP with NO authentication. ChatGPT's custom-connector UI only offers "No Auth"
@@ -93,7 +93,7 @@ def main() -> None:
 
     app = _build_app()
     print(
-        f"Land.com MCP (HTTP) on http://{host}:{port}/mcp  (NO auth)",
+        f"real-estate-mcp (HTTP) on http://{host}:{port}/mcp  (NO auth)",
         file=sys.stderr,
     )
     uvicorn.run(app, host=host, port=port, log_level="info")
